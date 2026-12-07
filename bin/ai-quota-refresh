@@ -16,20 +16,50 @@ import os
 import random
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
 
 HOME = os.path.expanduser("~")
 CACHE_DIR = os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache")
 STATE_FILE = os.path.join(CACHE_DIR, "ai-quota.state.json")
 PROMPT_FILE = os.path.join(CACHE_DIR, "ai-quota-prompt.zsh")
+WEBHOOK_STATE_FILE = os.path.join(CACHE_DIR, "ai-quota-webhook.state.json")
 
 DEFAULT_FUELGAUGE_DIR = os.path.join(HOME, ".local", "share", "ai-fuelgauge")
 
 PROBE_TIMEOUT = 75
 FRESH_MAX = 900  # 3 missed timer fires
+
+WEBHOOK_URL_ENV = "AI_QUOTA_ORCA_WEBHOOK_URL"
+WEBHOOK_COOLDOWN_ENV = "AI_QUOTA_WEBHOOK_COOLDOWN"
+WEBHOOK_TIMEOUT_ENV = "AI_QUOTA_WEBHOOK_TIMEOUT"
+WEBHOOK_5H_THRESHOLD = 20
+WEBHOOK_7D_THRESHOLD = 15
+WEBHOOK_DEFAULT_COOLDOWN = 7200  # 2 hours
+WEBHOOK_DEFAULT_TIMEOUT = 10
+
+AUTH_ERROR_KEYWORDS = (
+    "auth-expired",
+    "auth_expired",
+    "token-expired",
+    "token_expired",
+    "expired",
+    "unauthorized",
+    "unauthenticated",
+    "invalid_token",
+    "invalid token",
+    "not logged in",
+    "login required",
+    "re-authenticate",
+    "no-token-found",
+)
 
 LABEL_FG = 244
 FG_OK, FG_WARN, FG_CRIT = 76, 178, 196
@@ -114,32 +144,64 @@ def start_agy():
             [agy, "-p", "/quota", "--output-format", "json"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
         )
     except OSError as e:
         print(f"agy-failed: {e}", file=sys.stderr)
         return None
 
+
 def finish_agy(proc, deadline: float) -> dict:
-    """Collect the /quota JSON started by start_agy, or {} on any failure."""
+    """Collect the /quota JSON started by start_agy, or {} / error dict on failure."""
     if proc is None:
         return {}
     try:
-        out, _ = proc.communicate(timeout=max(1.0, deadline - time.monotonic()))
+        out, err = proc.communicate(timeout=max(1.0, deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.communicate()
         print("agy-failed: timeout", file=sys.stderr)
-        return {}
+        return {"error": "agy-timeout"}
+    err_text = (err or b"").decode("utf-8", "replace").strip()
     try:
         data = json.loads(out.decode("utf-8", "replace"))
     except ValueError as e:
         print(f"agy-failed: unparseable json ({e})", file=sys.stderr)
-        return {}
+        return {"error": err_text[:200] or "agy-unparseable-json"}
     return data if isinstance(data, dict) else {}
 
-def extract_agy(data: dict, bucket_id: str):
-    """Used-percent for one agy /quota bucket. Never raises."""
+
+def parse_reset(value):
+    """Epoch seconds for an ISO-8601 reset_time, or None. Never raises."""
+    if not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return None
+        ts = int(dt.timestamp())
+        return ts if ts > 0 else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def format_duration(seconds):
+    """Format duration in seconds like '3h45m' or '2d04h', or None."""
+    if seconds is None or isinstance(seconds, bool):
+        return None
+    s = max(0, int(seconds))
+    m, _ = divmod(s, 60)
+    h, m = divmod(m, 60)
+    d, h = divmod(h, 24)
+    if d > 0:
+        return f"{d}d{h:02d}h"
+    if h > 0:
+        return f"{h}h{m:02d}m"
+    return f"{m}m"
+
+
+def extract_agy_window(data: dict, bucket_id: str):
+    """(used-percent, reset epoch or None) for one agy /quota bucket. Never raises."""
     cmd = data.get("command")
     body = cmd.get("data") if isinstance(cmd, dict) else None
     groups = body.get("groups") if isinstance(body, dict) else None
@@ -151,13 +213,22 @@ def extract_agy(data: dict, bucket_id: str):
             if not isinstance(b, dict) or b.get("id") != bucket_id:
                 continue
             f = b.get("remaining_fraction")
-            if isinstance(f, bool) or not isinstance(f, (int, float)) or not 0 <= f <= 1:
+            if isinstance(f, bool) or not isinstance(f, (int, float)):
                 return None
-            return (1.0 - float(f)) * 100.0
+            if math.isnan(f) or math.isinf(f) or not 0 <= f <= 1:
+                return None
+            return (1.0 - float(f)) * 100.0, parse_reset(b.get("reset_time"))
     return None
 
-def extract(block, want_minutes: int):
-    """Used-percent for the given window, selected by window_minutes. Never raises.
+
+def extract_agy(data: dict, bucket_id: str):
+    """Used-percent for one agy /quota bucket. Never raises."""
+    got = extract_agy_window(data, bucket_id)
+    return got[0] if got is not None else None
+
+
+def extract_window(block, want_minutes: int, now: int | None = None):
+    """(used-percent, reset epoch or None) for the given window. Never raises.
 
     ai-fuelgauge copies the upstream slots into primary/secondary positionally
     without sorting by length, so both slots must be scanned.
@@ -171,10 +242,38 @@ def extract(block, want_minutes: int):
         u = w.get("used_percent")
         if isinstance(u, bool) or not isinstance(u, (int, float)):
             continue
-        if not 0 <= u <= 100:
+        if math.isnan(u) or math.isinf(u) or not 0 <= u <= 100:
             continue
-        return float(u)
+        reset_at = None
+        raw_reset = w.get("reset_at")
+        if (
+            isinstance(raw_reset, (int, float))
+            and not isinstance(raw_reset, bool)
+            and not math.isnan(raw_reset)
+            and not math.isinf(raw_reset)
+            and raw_reset > 0
+        ):
+            reset_at = int(raw_reset)
+        elif isinstance(raw_reset, str):
+            reset_at = parse_reset(raw_reset)
+        elif now is not None:
+            raw_reset_in = w.get("reset_in_seconds")
+            if (
+                isinstance(raw_reset_in, (int, float))
+                and not isinstance(raw_reset_in, bool)
+                and not math.isnan(raw_reset_in)
+                and not math.isinf(raw_reset_in)
+                and raw_reset_in >= 0
+            ):
+                reset_at = int(now) + int(raw_reset_in)
+        return float(u), reset_at
     return None
+
+
+def extract(block, want_minutes: int):
+    """Used-percent for the given window, selected by window_minutes. Never raises."""
+    got = extract_window(block, want_minutes)
+    return got[0] if got is not None else None
 
 
 def load_state() -> dict:
@@ -190,8 +289,11 @@ def load_state() -> dict:
         if not isinstance(entry, dict):
             continue
         used, at = entry.get("used"), entry.get("at")
-        if isinstance(used, (int, float)) and not isinstance(used, bool) and isinstance(at, int):
+        if isinstance(used, (int, float)) and not isinstance(used, bool) and isinstance(at, int) and not isinstance(at, bool):
             clean[key] = {"used": float(used), "at": at}
+            reset_at = entry.get("reset_at")
+            if isinstance(reset_at, int) and not isinstance(reset_at, bool) and reset_at > 0:
+                clean[key]["reset_at"] = reset_at
     return clean
 
 
@@ -251,6 +353,337 @@ def render_group(provider, cells, state, now):
     return head + "".join(lit), head + "".join(dim) + "?", provider + "".join(plain)
 
 
+def classify_error_kind(error_text: str, status: int | None = None) -> str:
+    """Classify a provider error as 'auth_expired' or 'error'."""
+    if status in (401, 403):
+        return "auth_expired"
+    lowered = (error_text or "").lower()
+    if any(kw in lowered for kw in AUTH_ERROR_KEYWORDS):
+        return "auth_expired"
+    if "401" in lowered or "403" in lowered:
+        return "auth_expired"
+    if "auth" in lowered and any(
+        tok in lowered
+        for tok in ("expire", "invalid", "fail", "missing", "denied", "token", "login", "refresh")
+    ):
+        return "auth_expired"
+    return "error"
+
+
+def detect_provider_errors(
+    data: dict,
+    agy_data: dict,
+    agy_active: bool,
+    fresh: dict,
+    state: dict,
+    now: int,
+) -> dict:
+    """Return {provider: (error_msg, error_kind) | None} for codex, claude, gemini."""
+    errors = {"codex": None, "claude": None, "gemini": None}
+
+    codex = data.get("codex") if isinstance(data, dict) else None
+    if isinstance(codex, dict):
+        has_codex_history = any(k in state for k in ("cx_5h", "cx_w"))
+        err = codex.get("error")
+        if isinstance(err, str) and err:
+            if not (err == "codex-not-in-path" and not has_codex_history):
+                errors["codex"] = (err, classify_error_kind(err))
+        else:
+            fresh_err = codex.get("_fresh_probe_error")
+            if isinstance(fresh_err, str) and fresh_err:
+                if not (fresh_err == "codex-not-in-path" and not has_codex_history):
+                    kind = classify_error_kind(fresh_err)
+                    has_fresh_codex = any(
+                        k in fresh and now - fresh[k]["at"] <= FRESH_MAX
+                        for k in ("cx_5h", "cx_w")
+                    )
+                    if kind == "auth_expired" or not has_fresh_codex:
+                        errors["codex"] = (fresh_err, kind)
+
+    claude = data.get("claude") if isinstance(data, dict) else None
+    if isinstance(claude, dict):
+        status = claude.get("status")
+        status_int = status if isinstance(status, int) and not isinstance(status, bool) else None
+        err = claude.get("error")
+        if isinstance(err, str) and err:
+            has_claude_history = any(k in state for k in ("cl_5h", "cl_w"))
+            if not (err == "no-token-found" and not has_claude_history and shutil.which("claude") is None):
+                errors["claude"] = (err, classify_error_kind(err, status_int))
+        elif status_int is not None and status_int >= 400:
+            msg = "env-token-expired" if status_int == 401 and claude.get("_env_token_mode") else f"http-{status_int}"
+            errors["claude"] = (msg, classify_error_kind(msg, status_int))
+
+    if agy_active and isinstance(agy_data, dict):
+        err = agy_data.get("error")
+        if err:
+            if isinstance(err, dict):
+                msg = str(err.get("message") or err.get("code") or json.dumps(err, separators=(",", ":")))
+            else:
+                msg = str(err)
+            msg = msg.strip()[:200]
+            if msg:
+                errors["gemini"] = (msg, classify_error_kind(msg))
+        else:
+            agy_status = agy_data.get("status")
+            if isinstance(agy_status, str) and agy_status.strip() and agy_status.strip().upper() not in ("SUCCESS", "OK"):
+                detail = agy_data.get("message") or agy_data.get("response") or agy_status
+                detail_str = str(detail).strip()[:200]
+                errors["gemini"] = (detail_str, classify_error_kind(f"{agy_status} {detail_str}"))
+
+    return errors
+
+
+def evaluate_alert_triggers(fresh: dict, state: dict, provider_errors: dict, now: int) -> list[dict]:
+    """Evaluate threshold and auth/probe error alert triggers from the current refresh."""
+    del state  # Threshold alerts fire only on fresh metrics; kept in signature for caller symmetry.
+    triggers = []
+    for provider, _label, cells in GROUPS:
+        for key, window_label, _minutes, _optional in cells:
+            entry = fresh.get(key)
+            if not isinstance(entry, dict) or now - entry["at"] > FRESH_MAX:
+                continue
+            rem = remaining(entry["used"])
+            threshold = WEBHOOK_5H_THRESHOLD if window_label == "5h" else WEBHOOK_7D_THRESHOLD
+            if rem <= threshold:
+                reset_at = entry.get("reset_at")
+                reset_in_s = (
+                    max(0, reset_at - now)
+                    if isinstance(reset_at, int) and not isinstance(reset_at, bool)
+                    else None
+                )
+                triggers.append({
+                    "key": f"{provider}:low_{window_label}",
+                    "provider": provider,
+                    "condition": f"low_{window_label}",
+                    "window": window_label,
+                    "remaining_percent": rem,
+                    "threshold_percent": threshold,
+                    "reset_in_seconds": reset_in_s,
+                    "reset_in": format_duration(reset_in_s),
+                    "reason": f"{provider} {window_label} remaining {rem}% <= {threshold}%",
+                })
+        err_info = provider_errors.get(provider)
+        if err_info is not None:
+            err_msg, err_kind = err_info
+            triggers.append({
+                "key": f"{provider}:{err_kind}",
+                "provider": provider,
+                "condition": err_kind,
+                "error": err_msg,
+                "reason": f"{provider} {err_kind}: {err_msg}",
+            })
+    return triggers
+
+
+def load_webhook_state(path: str | None = None) -> dict:
+    """Load persisted webhook cooldown timestamps, returning an empty dict on errors."""
+    target = path or WEBHOOK_STATE_FILE
+    try:
+        with open(target, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError):
+        return {"cooldowns": {}}
+    if not isinstance(raw, dict):
+        return {"cooldowns": {}}
+    source = raw.get("cooldowns") if "cooldowns" in raw else raw
+    if not isinstance(source, dict):
+        return {"cooldowns": {}}
+    clean = {}
+    for k, ts in source.items():
+        if isinstance(k, str) and isinstance(ts, int) and not isinstance(ts, bool):
+            clean[k] = ts
+    return {"cooldowns": clean}
+
+
+def save_webhook_state(state: dict, path: str | None = None) -> None:
+    """Atomically persist webhook cooldown state."""
+    target = path or WEBHOOK_STATE_FILE
+    write_atomic(target, json.dumps(state, separators=(",", ":")) + "\n")
+
+
+def filter_cooled_down(triggers: list[dict], cooldowns: dict, now: int, cooldown_seconds: int) -> list[dict]:
+    """Return only triggers whose provider+condition cooldown has elapsed."""
+    active = []
+    for trig in triggers:
+        last_sent = cooldowns.get(trig["key"])
+        if last_sent is None or (now - last_sent) >= cooldown_seconds:
+            active.append(trig)
+    return active
+
+
+def build_webhook_payload(state: dict, provider_errors: dict, active_triggers: list[dict], now: int) -> dict:
+    """Build the JSON summary payload posted to the Orca webhook."""
+    providers = {}
+    for provider, _label, cells in GROUPS:
+        err_info = provider_errors.get(provider)
+        err_msg, err_kind = err_info if err_info is not None else (None, None)
+        prov_summary = {
+            "5h": None,
+            "7d": None,
+            "error": err_msg,
+            "error_kind": err_kind,
+        }
+        for key, window_label, _minutes, _optional in cells:
+            entry = state.get(key)
+            if not isinstance(entry, dict):
+                prov_summary[window_label] = {
+                    "remaining_percent": None,
+                    "reset_at": None,
+                    "reset_in_seconds": None,
+                    "reset_in": None,
+                    "stale": False,
+                }
+            else:
+                rem = remaining(entry["used"])
+                reset_at = entry.get("reset_at")
+                if not (isinstance(reset_at, int) and not isinstance(reset_at, bool)):
+                    reset_at = None
+                reset_in_s = max(0, reset_at - now) if reset_at is not None else None
+                prov_summary[window_label] = {
+                    "remaining_percent": rem,
+                    "reset_at": reset_at,
+                    "reset_in_seconds": reset_in_s,
+                    "reset_in": format_duration(reset_in_s),
+                    "stale": (now - entry["at"] > FRESH_MAX),
+                }
+        providers[provider] = prov_summary
+
+    public_triggers = [{k: v for k, v in trig.items() if k != "key"} for trig in active_triggers]
+    summary = "AI quota alert: " + ", ".join(t["reason"] for t in public_triggers)
+    return {
+        "event": "ai_quota_alert",
+        "source": "p10k-ai-quota",
+        "timestamp": now,
+        "timestamp_iso": datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "host": socket.gethostname(),
+        "summary": summary,
+        "triggers": public_triggers,
+        "providers": providers,
+    }
+
+
+def _is_valid_webhook_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return False
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
+def post_webhook(url: str, payload: dict, timeout: float = WEBHOOK_DEFAULT_TIMEOUT) -> bool:
+    """POST the alert payload to the configured webhook URL. Never logs URL or raises."""
+    if not _is_valid_webhook_url(url):
+        return False
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "User-Agent": "p10k-ai-quota",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", None) or resp.getcode()
+            return 200 <= int(status) < 300
+    except urllib.error.HTTPError as e:
+        try:
+            e.close()
+        except Exception:
+            pass
+        print(f"webhook-failed: HTTP {e.code}", file=sys.stderr)
+        return False
+    except urllib.error.URLError as e:
+        reason_name = type(e.reason).__name__ if e.reason is not None else "URLError"
+        print(f"webhook-failed: {reason_name}", file=sys.stderr)
+        return False
+    except Exception as e:
+        print(f"webhook-failed: {type(e).__name__}", file=sys.stderr)
+        return False
+
+
+def _parse_nonneg_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        return default
+    return val if val >= 0 else default
+
+
+def _parse_pos_float_env(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = float(raw.strip())
+    except ValueError:
+        return default
+    return val if (not math.isnan(val) and not math.isinf(val) and val > 0) else default
+
+
+def notify_webhook_if_needed(
+    data: dict,
+    agy_data: dict,
+    agy_active: bool,
+    fresh: dict,
+    state: dict,
+    now: int,
+    *,
+    webhook_url: str | None = None,
+    cooldown_seconds: int | None = None,
+    timeout: float | None = None,
+    webhook_state_file: str | None = None,
+) -> bool:
+    """Fail-safe webhook notification entry point. Never raises or logs URLs."""
+    url = (webhook_url if webhook_url is not None else os.environ.get(WEBHOOK_URL_ENV, "")).strip()
+    if not url:
+        return False
+    if not _is_valid_webhook_url(url):
+        print("webhook-skipped: invalid url", file=sys.stderr)
+        return False
+
+    cd_sec = (
+        cooldown_seconds
+        if cooldown_seconds is not None and cooldown_seconds >= 0
+        else _parse_nonneg_int_env(WEBHOOK_COOLDOWN_ENV, WEBHOOK_DEFAULT_COOLDOWN)
+    )
+    req_timeout = (
+        timeout
+        if timeout is not None and timeout > 0
+        else _parse_pos_float_env(WEBHOOK_TIMEOUT_ENV, WEBHOOK_DEFAULT_TIMEOUT)
+    )
+
+    try:
+        provider_errors = detect_provider_errors(data, agy_data, agy_active, fresh, state, now)
+        triggers = evaluate_alert_triggers(fresh, state, provider_errors, now)
+        if not triggers:
+            return False
+
+        wh_state = load_webhook_state(webhook_state_file)
+        cooldowns = wh_state.get("cooldowns", {})
+        active_triggers = filter_cooled_down(triggers, cooldowns, now, cd_sec)
+        if not active_triggers:
+            return False
+
+        payload = build_webhook_payload(state, provider_errors, active_triggers, now)
+        if not post_webhook(url, payload, timeout=req_timeout):
+            return False
+
+        for trig in active_triggers:
+            cooldowns[trig["key"]] = now
+        wh_state["cooldowns"] = cooldowns
+        save_webhook_state(wh_state, webhook_state_file)
+        return True
+    except Exception as e:
+        print(f"webhook-failed: {type(e).__name__}", file=sys.stderr)
+        return False
+
+
 def main() -> int:
     # launchd has no RandomizedDelaySec; jitter here so a fleet of machines
     # doesn't hit the endpoint in lockstep. systemd already jitters for us.
@@ -280,23 +713,29 @@ def main() -> int:
     # Codex falls back to a stale sqlite snapshot when the app-server probe
     # fails, so timestamp its metrics with as_of rather than now.
     as_of = codex.get("as_of") if isinstance(codex, dict) else None
-    cx_at = min(now, int(as_of)) if isinstance(as_of, int) else now
+    cx_at = min(now, int(as_of)) if isinstance(as_of, int) and not isinstance(as_of, bool) else now
     for key, _, minutes, _ in GROUPS[0][2]:
-        u = extract(codex, minutes)
-        if u is not None:
-            fresh[key] = {"used": u, "at": cx_at}
+        got = extract_window(codex, minutes, now=now)
+        if got is not None:
+            fresh[key] = {"used": got[0], "at": cx_at}
+            if got[1] is not None:
+                fresh[key]["reset_at"] = got[1]
 
     if isinstance(claude, dict) and claude.get("status") == 200:
         for key, _, minutes, _ in GROUPS[1][2]:
-            u = extract(claude, minutes)
-            if u is not None:
-                fresh[key] = {"used": u, "at": now}
+            got = extract_window(claude, minutes, now=now)
+            if got is not None:
+                fresh[key] = {"used": got[0], "at": now}
+                if got[1] is not None:
+                    fresh[key]["reset_at"] = got[1]
 
     agy_data = finish_agy(agy_proc, agy_deadline)
     for key, bucket_id in AGY_BUCKETS.items():
-        u = extract_agy(agy_data, bucket_id)
-        if u is not None:
-            fresh[key] = {"used": u, "at": now}
+        got = extract_agy_window(agy_data, bucket_id)
+        if got is not None:
+            fresh[key] = {"used": got[0], "at": now}
+            if got[1] is not None:
+                fresh[key]["reset_at"] = got[1]
 
     # Only ever overwrite a metric this run actually resolved. A failed or
     # partial probe deletes nothing; the metric just ages and picks up a "?".
@@ -329,6 +768,8 @@ def main() -> int:
             )
         plains.append(plain)
     write_atomic(PROMPT_FILE, "\n".join(lines) + "\n")
+
+    notify_webhook_if_needed(data, agy_data, agy_proc is not None, fresh, state, now)
 
     required = sum(1 for _, _, cells in groups for c in cells if not c[3])
     if len(fresh) >= required:
