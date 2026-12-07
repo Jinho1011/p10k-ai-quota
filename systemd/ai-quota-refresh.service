@@ -7,6 +7,7 @@ Wants=network-online.target
 Type=oneshot
 Environment=HOME=%h
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=-__REPO_DIR__/.env
 EnvironmentFile=-%h/.config/p10k-ai-quota/webhook.env
 ExecStart=%h/.local/bin/ai-quota-refresh
 TimeoutStartSec=90

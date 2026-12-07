@@ -188,7 +188,7 @@ Environment variables:
 | `AI_QUOTA_CMD` | Override the probe command entirely. It has to print ai-fuelgauge `--json` output. |
 | `AI_FUELGAUGE_DIR` | Where ai-fuelgauge lives. Default `~/.local/share/ai-fuelgauge`; the installer honours it too. |
 | `AI_QUOTA_JITTER` | Seconds of random sleep before probing. The launchd plist sets it to `20`, since launchd has no `RandomizedDelaySec`. |
-| `AI_QUOTA_ORCA_WEBHOOK_URL` | Optional Orca webhook URL for quota threshold (`5h <= 20%`, `7d <= 15%`) and auth-expiry/error alerts. Unset disables alerting completely. For systemd, put it in `~/.config/p10k-ai-quota/webhook.env` (`chmod 600`), which `ai-quota-refresh.service` loads optionally via `EnvironmentFile=-%h/.config/p10k-ai-quota/webhook.env`. |
+| `AI_QUOTA_ORCA_WEBHOOK_URL` | Optional Orca webhook URL for quota threshold (`5h <= 20%`, `7d <= 15%`) and auth-expiry/error alerts. Unset disables alerting completely. For systemd, put it in `<repo>/.env` (wired automatically by `install.sh`) or `~/.config/p10k-ai-quota/webhook.env` (`chmod 600`; overrides `<repo>/.env` when both exist). |
 | `AI_QUOTA_WEBHOOK_COOLDOWN` | Per provider+condition alert cooldown in seconds (default `7200`, i.e. 2 hours; stored in `~/.cache/ai-quota-webhook.state.json`). |
 | `_AI_QUOTA_FILE` | Path to the pre-rendered prompt file. Default `~/.cache/ai-quota-prompt.zsh`. |
 | `_AI_QUOTA_MAX_AGE` | Shell-side staleness cutoff in seconds. Default `900`. |
