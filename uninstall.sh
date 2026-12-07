@@ -26,7 +26,7 @@ fi
 printf '\nRemoving files\n'
 for f in "$BIN_DIR/ai-quota-refresh" "$ZSH_DIR/p10k-ai-quota.zsh" \
          "$CACHE_DIR/ai-quota-prompt.zsh" "$CACHE_DIR/ai-quota.state.json" \
-         "$CACHE_DIR/ai-quota-refresh.log"; do
+         "$CACHE_DIR/ai-quota-webhook.state.json" "$CACHE_DIR/ai-quota-refresh.log"; do
   if [ -e "$f" ]; then rm -f "$f"; ok "$f"; fi
 done
 
