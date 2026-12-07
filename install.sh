@@ -239,9 +239,13 @@ elif [ "$PLATFORM" = linux ]; then
   if [ "$DRY_RUN" = 1 ]; then
     printf '  DRY install systemd units into %s\n' "$UNIT_DIR"
   else
-    install -m 644 "$SRC/systemd/ai-quota-refresh.service" "$UNIT_DIR/"
+    SRC_ESC="$(printf '%s' "$SRC" | sed 's/[|&\\]/\\&/g')"
+    sed "s|__REPO_DIR__|$SRC_ESC|g" "$SRC/systemd/ai-quota-refresh.service" \
+      > "$UNIT_DIR/ai-quota-refresh.service"
+    chmod 644 "$UNIT_DIR/ai-quota-refresh.service"
     sed "s/__INTERVAL__/$INTERVAL/" "$SRC/systemd/ai-quota-refresh.timer" \
       > "$UNIT_DIR/ai-quota-refresh.timer"
+    chmod 644 "$UNIT_DIR/ai-quota-refresh.timer"
     systemctl --user daemon-reload
     systemctl --user enable --now ai-quota-refresh.timer
     ok "systemd timer enabled"

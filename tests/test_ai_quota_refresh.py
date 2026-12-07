@@ -15,6 +15,8 @@ from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BIN_PATH = REPO_ROOT / "bin" / "ai-quota-refresh"
+GITIGNORE_PATH = REPO_ROOT / ".gitignore"
+INSTALL_SH_PATH = REPO_ROOT / "install.sh"
 SYSTEMD_SERVICE_PATH = REPO_ROOT / "systemd" / "ai-quota-refresh.service"
 ZSH_PATH = REPO_ROOT / "zsh" / "p10k-ai-quota.zsh"
 
@@ -534,7 +536,15 @@ class AiQuotaWebhookTests(unittest.TestCase):
 
     def test_repo_hygiene_systemd_and_zsh_prompt_untouched(self):
         service_text = SYSTEMD_SERVICE_PATH.read_text(encoding="utf-8")
-        self.assertIn("EnvironmentFile=-%h/.config/p10k-ai-quota/webhook.env", service_text)
+        repo_env_line = "EnvironmentFile=-__REPO_DIR__/.env"
+        user_env_line = "EnvironmentFile=-%h/.config/p10k-ai-quota/webhook.env"
+        self.assertIn(repo_env_line, service_text)
+        self.assertIn(user_env_line, service_text)
+        self.assertLess(service_text.index(repo_env_line), service_text.index(user_env_line))
+        self.assertNotIn("/home/", service_text)
+
+        gitignore_lines = [line.strip() for line in GITIGNORE_PATH.read_text(encoding="utf-8").splitlines()]
+        self.assertIn(".env", gitignore_lines)
 
         zsh_code_lines = [
             line.lower()
@@ -546,6 +556,62 @@ class AiQuotaWebhookTests(unittest.TestCase):
         self.assertNotIn("curl", zsh_code)
         self.assertNotIn("http", zsh_code)
         self.assertNotIn("python", zsh_code)
+
+    @unittest.skipUnless(sys.platform == "linux", "systemd install test is Linux-only")
+    def test_install_sh_renders_repo_dotenv_in_systemd_unit(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            xdg_config = root / "config"
+            xdg_cache = root / "cache"
+            stub_bin = root / "stub_bin"
+            systemctl_log = root / "systemctl.log"
+            for d in (home, xdg_config, xdg_cache, stub_bin):
+                d.mkdir(parents=True, exist_ok=True)
+
+            stubs = {
+                "zsh": "#!/bin/sh\nexit 0\n",
+                "loginctl": "#!/bin/sh\necho yes\nexit 0\n",
+                "ai-usage": "#!/bin/sh\necho '{}'\nexit 0\n",
+                "agy": "#!/bin/sh\necho '{}'\nexit 0\n",
+                "systemctl": f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{systemctl_log}"\nexit 0\n',
+            }
+            for name, body in stubs.items():
+                p = stub_bin / name
+                p.write_text(body, encoding="utf-8")
+                p.chmod(0o755)
+
+            env = {
+                "HOME": str(home),
+                "XDG_CONFIG_HOME": str(xdg_config),
+                "XDG_CACHE_HOME": str(xdg_cache),
+                "PATH": f"{stub_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            }
+            res = subprocess.run(
+                ["bash", str(INSTALL_SH_PATH)],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
+
+            unit_path = xdg_config / "systemd" / "user" / "ai-quota-refresh.service"
+            self.assertTrue(unit_path.is_file())
+            self.assertEqual(stat.S_IMODE(unit_path.stat().st_mode), 0o644)
+
+            unit_text = unit_path.read_text(encoding="utf-8")
+            repo_env_line = f"EnvironmentFile=-{REPO_ROOT}/.env"
+            user_env_line = "EnvironmentFile=-%h/.config/p10k-ai-quota/webhook.env"
+            self.assertIn(repo_env_line, unit_text)
+            self.assertIn(user_env_line, unit_text)
+            self.assertLess(unit_text.index(repo_env_line), unit_text.index(user_env_line))
+            self.assertNotIn("__REPO_DIR__", unit_text)
+
+            sc_log = systemctl_log.read_text(encoding="utf-8")
+            self.assertIn("--user daemon-reload", sc_log)
+            self.assertIn("--user enable --now ai-quota-refresh.timer", sc_log)
 
 
 if __name__ == "__main__":
