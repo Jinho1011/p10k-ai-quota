@@ -38,12 +38,12 @@ PROBE_TIMEOUT = 75
 FRESH_MAX = 900  # 3 missed timer fires
 
 WEBHOOK_URL_ENV = "AI_QUOTA_ORCA_WEBHOOK_URL"
-WEBHOOK_COOLDOWN_ENV = "AI_QUOTA_WEBHOOK_COOLDOWN"
 WEBHOOK_TIMEOUT_ENV = "AI_QUOTA_WEBHOOK_TIMEOUT"
 WEBHOOK_5H_THRESHOLD = 20
 WEBHOOK_7D_THRESHOLD = 15
-WEBHOOK_DEFAULT_COOLDOWN = 7200  # 2 hours
+WEBHOOK_RESET_AT_TOLERANCE = 60  # seconds; absorbs +/-1s ISO rounding & reset_in_seconds drift
 WEBHOOK_DEFAULT_TIMEOUT = 10
+ERROR_CONDITIONS = ("auth_expired", "error")
 
 AUTH_ERROR_KEYWORDS = (
     "auth-expired",
@@ -85,6 +85,11 @@ GROUPS = (
 # agy /quota bucket id per Gemini state key.
 AGY_BUCKETS = {"gm_5h": "gemini-5h", "gm_w": "gemini-weekly"}
 METRIC_KEYS = tuple(c[0] for _, _, cells in GROUPS for c in cells)
+WINDOW_SECONDS = {
+    f"low_{window}": minutes * 60
+    for _, _, cells in GROUPS
+    for _, window, minutes, _ in cells
+}
 
 INSTALL_HINT = (
     "ai-fuelgauge not found. Install it with:\n"
@@ -445,12 +450,13 @@ def evaluate_alert_triggers(fresh: dict, state: dict, provider_errors: dict, now
             rem = remaining(entry["used"])
             threshold = WEBHOOK_5H_THRESHOLD if window_label == "5h" else WEBHOOK_7D_THRESHOLD
             if rem <= threshold:
-                reset_at = entry.get("reset_at")
-                reset_in_s = (
-                    max(0, reset_at - now)
-                    if isinstance(reset_at, int) and not isinstance(reset_at, bool)
+                raw_reset = entry.get("reset_at")
+                reset_at = (
+                    raw_reset
+                    if isinstance(raw_reset, int) and not isinstance(raw_reset, bool) and raw_reset > 0
                     else None
                 )
+                reset_in_s = max(0, reset_at - now) if reset_at is not None else None
                 triggers.append({
                     "key": f"{provider}:low_{window_label}",
                     "provider": provider,
@@ -458,6 +464,7 @@ def evaluate_alert_triggers(fresh: dict, state: dict, provider_errors: dict, now
                     "window": window_label,
                     "remaining_percent": rem,
                     "threshold_percent": threshold,
+                    "reset_at": reset_at,
                     "reset_in_seconds": reset_in_s,
                     "reset_in": format_duration(reset_in_s),
                     "reason": f"{provider} {window_label} remaining {rem}% <= {threshold}%",
@@ -476,39 +483,123 @@ def evaluate_alert_triggers(fresh: dict, state: dict, provider_errors: dict, now
 
 
 def load_webhook_state(path: str | None = None) -> dict:
-    """Load persisted webhook cooldown timestamps, returning an empty dict on errors."""
+    """Load persisted webhook alert dedupe state, returning an empty state on errors."""
     target = path or WEBHOOK_STATE_FILE
     try:
         with open(target, "r", encoding="utf-8") as fh:
             raw = json.load(fh)
     except (OSError, ValueError):
-        return {"cooldowns": {}}
+        return {"alerts": {}}
     if not isinstance(raw, dict):
-        return {"cooldowns": {}}
-    source = raw.get("cooldowns") if "cooldowns" in raw else raw
-    if not isinstance(source, dict):
-        return {"cooldowns": {}}
+        return {"alerts": {}}
+
     clean = {}
-    for k, ts in source.items():
-        if isinstance(k, str) and isinstance(ts, int) and not isinstance(ts, bool):
-            clean[k] = ts
-    return {"cooldowns": clean}
+    alerts = raw.get("alerts")
+    if isinstance(alerts, dict):
+        for k, entry in alerts.items():
+            if not isinstance(k, str) or not isinstance(entry, dict):
+                continue
+            sent_at = entry.get("sent_at")
+            if not isinstance(sent_at, int) or isinstance(sent_at, bool):
+                continue
+            item = {"sent_at": sent_at}
+            if k.endswith((":low_5h", ":low_7d")) or "reset_at" in entry:
+                ra = entry.get("reset_at")
+                item["reset_at"] = (
+                    ra if isinstance(ra, int) and not isinstance(ra, bool) and ra > 0 else None
+                )
+            clean[k] = item
+        return {"alerts": clean}
+
+    cooldowns = raw.get("cooldowns")
+    if isinstance(cooldowns, dict):
+        for k, ts in cooldowns.items():
+            if not isinstance(k, str) or not isinstance(ts, int) or isinstance(ts, bool):
+                continue
+            if k.endswith((":low_5h", ":low_7d")):
+                clean[k] = {"sent_at": ts, "reset_at": None}
+            else:
+                clean[k] = {"sent_at": ts}
+        return {"alerts": clean}
+
+    return {"alerts": {}}
 
 
 def save_webhook_state(state: dict, path: str | None = None) -> None:
-    """Atomically persist webhook cooldown state."""
+    """Atomically persist webhook alert dedupe state."""
     target = path or WEBHOOK_STATE_FILE
     write_atomic(target, json.dumps(state, separators=(",", ":")) + "\n")
 
 
-def filter_cooled_down(triggers: list[dict], cooldowns: dict, now: int, cooldown_seconds: int) -> list[dict]:
-    """Return only triggers whose provider+condition cooldown has elapsed."""
+def _same_reset_window(prev_reset: int, curr_reset: int) -> bool:
+    return abs(curr_reset - prev_reset) <= WEBHOOK_RESET_AT_TOLERANCE
+
+
+def reconcile_webhook_alerts(
+    alerts: dict,
+    fresh: dict,
+    provider_errors: dict,
+    triggers: list[dict],
+    now: int,
+) -> tuple[list[dict], dict, bool]:
+    """Clear recovered alerts and return triggers that have not fired in the current window/state."""
+    next_alerts = {k: dict(v) for k, v in alerts.items()}
+    changed = False
+
+    # Phase 1a: Threshold recovery (only on fresh readings).
+    for provider, _label, cells in GROUPS:
+        for key, window_label, _minutes, _optional in cells:
+            entry = fresh.get(key)
+            if not isinstance(entry, dict) or now - entry["at"] > FRESH_MAX:
+                continue
+            rem = remaining(entry["used"])
+            threshold = WEBHOOK_5H_THRESHOLD if window_label == "5h" else WEBHOOK_7D_THRESHOLD
+            if rem > threshold:
+                alert_key = f"{provider}:low_{window_label}"
+                if alert_key in next_alerts:
+                    del next_alerts[alert_key]
+                    changed = True
+
+    # Phase 1b: Error resolution (error=null).
+    for provider, _label, _cells in GROUPS:
+        if provider_errors.get(provider) is None:
+            for err_kind in ERROR_CONDITIONS:
+                alert_key = f"{provider}:{err_kind}"
+                if alert_key in next_alerts:
+                    del next_alerts[alert_key]
+                    changed = True
+
+    # Phase 2: Filter triggers against active deduplicated alerts.
     active = []
     for trig in triggers:
-        last_sent = cooldowns.get(trig["key"])
-        if last_sent is None or (now - last_sent) >= cooldown_seconds:
-            active.append(trig)
-    return active
+        alert_key = trig["key"]
+        cond = trig["condition"]
+        prev = next_alerts.get(alert_key)
+        if cond in WINDOW_SECONDS:
+            curr_reset = trig.get("reset_at")
+            if prev is None:
+                active.append(trig)
+            else:
+                prev_reset = prev.get("reset_at")
+                if curr_reset is None:
+                    # Fallback when reset_at is null: keep existing state as-is.
+                    continue
+                if prev_reset is None:
+                    window_secs = WINDOW_SECONDS[cond]
+                    sent_at = prev.get("sent_at", 0)
+                    if sent_at >= curr_reset - window_secs - WEBHOOK_RESET_AT_TOLERANCE:
+                        # Same window (previously null reset_at or migrated legacy state): backfill reset_at.
+                        prev["reset_at"] = curr_reset
+                        changed = True
+                    else:
+                        active.append(trig)
+                elif not _same_reset_window(prev_reset, curr_reset):
+                    active.append(trig)
+        else:
+            if prev is None:
+                active.append(trig)
+
+    return active, next_alerts, changed
 
 
 def build_webhook_payload(state: dict, provider_errors: dict, active_triggers: list[dict], now: int) -> dict:
@@ -604,17 +695,6 @@ def post_webhook(url: str, payload: dict, timeout: float = WEBHOOK_DEFAULT_TIMEO
         return False
 
 
-def _parse_nonneg_int_env(name: str, default: int) -> int:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        val = int(raw.strip())
-    except ValueError:
-        return default
-    return val if val >= 0 else default
-
-
 def _parse_pos_float_env(name: str, default: float) -> float:
     raw = os.environ.get(name)
     if raw is None or not raw.strip():
@@ -635,7 +715,6 @@ def notify_webhook_if_needed(
     now: int,
     *,
     webhook_url: str | None = None,
-    cooldown_seconds: int | None = None,
     timeout: float | None = None,
     webhook_state_file: str | None = None,
 ) -> bool:
@@ -647,11 +726,6 @@ def notify_webhook_if_needed(
         print("webhook-skipped: invalid url", file=sys.stderr)
         return False
 
-    cd_sec = (
-        cooldown_seconds
-        if cooldown_seconds is not None and cooldown_seconds >= 0
-        else _parse_nonneg_int_env(WEBHOOK_COOLDOWN_ENV, WEBHOOK_DEFAULT_COOLDOWN)
-    )
     req_timeout = (
         timeout
         if timeout is not None and timeout > 0
@@ -661,22 +735,34 @@ def notify_webhook_if_needed(
     try:
         provider_errors = detect_provider_errors(data, agy_data, agy_active, fresh, state, now)
         triggers = evaluate_alert_triggers(fresh, state, provider_errors, now)
-        if not triggers:
-            return False
-
         wh_state = load_webhook_state(webhook_state_file)
-        cooldowns = wh_state.get("cooldowns", {})
-        active_triggers = filter_cooled_down(triggers, cooldowns, now, cd_sec)
+        alerts = wh_state.get("alerts", {})
+        active_triggers, next_alerts, state_changed = reconcile_webhook_alerts(
+            alerts, fresh, provider_errors, triggers, now
+        )
         if not active_triggers:
+            if state_changed:
+                wh_state["alerts"] = next_alerts
+                save_webhook_state(wh_state, webhook_state_file)
             return False
 
         payload = build_webhook_payload(state, provider_errors, active_triggers, now)
         if not post_webhook(url, payload, timeout=req_timeout):
+            if state_changed:
+                wh_state["alerts"] = next_alerts
+                save_webhook_state(wh_state, webhook_state_file)
             return False
 
         for trig in active_triggers:
-            cooldowns[trig["key"]] = now
-        wh_state["cooldowns"] = cooldowns
+            alert_key = trig["key"]
+            if trig["condition"] in WINDOW_SECONDS:
+                next_alerts[alert_key] = {
+                    "sent_at": now,
+                    "reset_at": trig.get("reset_at"),
+                }
+            else:
+                next_alerts[alert_key] = {"sent_at": now}
+        wh_state["alerts"] = next_alerts
         save_webhook_state(wh_state, webhook_state_file)
         return True
     except Exception as e:

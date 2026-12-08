@@ -75,7 +75,7 @@ class AiQuotaWebhookTests(unittest.TestCase):
         fake_env = {
             k: v
             for k, v in os.environ.items()
-            if k not in ("AI_QUOTA_ORCA_WEBHOOK_URL", "AI_QUOTA_WEBHOOK_COOLDOWN", "AI_QUOTA_WEBHOOK_TIMEOUT")
+            if k not in ("AI_QUOTA_ORCA_WEBHOOK_URL", "AI_QUOTA_WEBHOOK_TIMEOUT")
         }
         if env:
             fake_env.update(env)
@@ -348,13 +348,15 @@ class AiQuotaWebhookTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         mocked_open.assert_not_called()
 
-    def test_cooldown_per_provider_and_condition(self):
+    def test_dedupe_same_reset_window_suppresses_after_hours(self):
         t0 = 1_800_000_000
+        reset_5h = t0 + 18000
+        reset_7d = t0 + 604800
         low_claude_5h = {
             "claude": {
                 "status": 200,
-                "primary": {"window_minutes": 300, "used_percent": 85.0, "reset_at": t0 + 3000},
-                "secondary": {"window_minutes": 10080, "used_percent": 10.0, "reset_at": t0 + 100000},
+                "primary": {"window_minutes": 300, "used_percent": 85.0, "reset_at": reset_5h},
+                "secondary": {"window_minutes": 10080, "used_percent": 10.0, "reset_at": reset_7d},
             }
         }
 
@@ -375,22 +377,44 @@ class AiQuotaWebhookTests(unittest.TestCase):
             self.assertEqual(len(sent_payloads), 1)
             self.assertTrue(os.path.exists(self.webhook_state_file))
             self.assertEqual(stat.S_IMODE(os.stat(self.webhook_state_file).st_mode), 0o600)
+            saved = aiq.load_webhook_state(self.webhook_state_file)
+            self.assertEqual(
+                saved["alerts"]["claude:low_5h"],
+                {"sent_at": t0, "reset_at": reset_5h},
+            )
 
-            # 2) Same condition 1h later (< 2h default) -> suppressed
+            # 2) Same reset_at after 1h, 2h (former cooldown), and 4h -> still suppressed
+            for dt in (3600, 7200, 14400):
+                self._run_main(
+                    low_claude_5h,
+                    agy_present=False,
+                    now=t0 + dt,
+                    env={"AI_QUOTA_ORCA_WEBHOOK_URL": TEST_WEBHOOK_URL},
+                )
+            self.assertEqual(len(sent_payloads), 1)
+
+            # 3) +/-1s reset_at jitter within tolerance -> still suppressed
+            jittered = {
+                "claude": {
+                    "status": 200,
+                    "primary": {"window_minutes": 300, "used_percent": 86.0, "reset_at": reset_5h + 1},
+                    "secondary": {"window_minutes": 10080, "used_percent": 10.0, "reset_at": reset_7d},
+                }
+            }
             self._run_main(
-                low_claude_5h,
+                jittered,
                 agy_present=False,
-                now=t0 + 3600,
+                now=t0 + 14700,
                 env={"AI_QUOTA_ORCA_WEBHOOK_URL": TEST_WEBHOOK_URL},
             )
             self.assertEqual(len(sent_payloads), 1)
 
-            # 3) Different condition on same provider (low_7d) + different provider (gemini low_5h) -> fires for active only
+            # 4) Different condition on same provider (low_7d) + different provider (gemini low_5h) -> fires only those
             low_both_7d_and_gemini = {
                 "claude": {
                     "status": 200,
-                    "primary": {"window_minutes": 300, "used_percent": 85.0},
-                    "secondary": {"window_minutes": 10080, "used_percent": 90.0},
+                    "primary": {"window_minutes": 300, "used_percent": 85.0, "reset_at": reset_5h},
+                    "secondary": {"window_minutes": 10080, "used_percent": 90.0, "reset_at": reset_7d},
                 }
             }
             agy_low = {
@@ -412,58 +436,334 @@ class AiQuotaWebhookTests(unittest.TestCase):
                 low_both_7d_and_gemini,
                 agy_data=agy_low,
                 agy_present=True,
-                now=t0 + 3660,
+                now=t0 + 15000,
                 env={"AI_QUOTA_ORCA_WEBHOOK_URL": TEST_WEBHOOK_URL},
             )
             self.assertEqual(len(sent_payloads), 2)
             active_keys = {(t["provider"], t["condition"]) for t in sent_payloads[1]["triggers"]}
             self.assertEqual(active_keys, {("claude", "low_7d"), ("gemini", "low_5h")})
 
-            # Prior cooldown timestamp for claude:low_5h must still be t0
-            saved = aiq.load_webhook_state(self.webhook_state_file)
-            self.assertEqual(saved["cooldowns"]["claude:low_5h"], t0)
-            self.assertEqual(saved["cooldowns"]["claude:low_7d"], t0 + 3660)
+            saved2 = aiq.load_webhook_state(self.webhook_state_file)
+            self.assertEqual(saved2["alerts"]["claude:low_5h"], {"sent_at": t0, "reset_at": reset_5h})
+            self.assertEqual(saved2["alerts"]["claude:low_7d"], {"sent_at": t0 + 15000, "reset_at": reset_7d})
+            self.assertEqual(saved2["alerts"]["gemini:low_5h"], {"sent_at": t0 + 15000, "reset_at": None})
 
-            # 4) After 7200s from t0, claude:low_5h fires again
+    def test_resends_on_new_reset_window_and_after_recovery(self):
+        t0 = 1_800_000_000
+        r1 = t0 + 200000
+        r2 = r1 + 604800
+
+        def codex_payload(used_percent, reset_at):
+            return {
+                "codex": {
+                    "as_of": t0,  # Note: per-call `now` is passed when building test dicts below
+                    "secondary": {"window_minutes": 10080, "used_percent": used_percent, "reset_at": reset_at},
+                }
+            }
+
+        sent_payloads = []
+
+        def fake_urlopen(req, timeout=None):
+            sent_payloads.append(json.loads(req.data.decode("utf-8")))
+            return _FakeHTTPResponse(200)
+
+        with mock.patch.object(aiq.urllib.request, "urlopen", side_effect=fake_urlopen):
+            # 1) Initial trigger in window R1
+            p1 = codex_payload(90.0, r1)
+            p1["codex"]["as_of"] = t0
+            self._run_main(p1, agy_present=False, now=t0, env={"AI_QUOTA_ORCA_WEBHOOK_URL": TEST_WEBHOOK_URL})
+            self.assertEqual(len(sent_payloads), 1)
+
+            # 2) Same R1 later -> suppressed
+            p2 = codex_payload(92.0, r1)
+            p2["codex"]["as_of"] = t0 + 10000
+            self._run_main(p2, agy_present=False, now=t0 + 10000, env={"AI_QUOTA_ORCA_WEBHOOK_URL": TEST_WEBHOOK_URL})
+            self.assertEqual(len(sent_payloads), 1)
+
+            # 3) Missing/stale probe does NOT clear alert state; subsequent R1 low stays suppressed
             self._run_main(
-                low_claude_5h,
+                {"codex": {}},
                 agy_present=False,
-                now=t0 + 7200,
+                now=t0 + 10300,
+                env={"AI_QUOTA_ORCA_WEBHOOK_URL": TEST_WEBHOOK_URL},
+            )
+            saved_after_miss = aiq.load_webhook_state(self.webhook_state_file)
+            self.assertIn("codex:low_7d", saved_after_miss["alerts"])
+
+            p3 = codex_payload(93.0, r1)
+            p3["codex"]["as_of"] = t0 + 10600
+            self._run_main(p3, agy_present=False, now=t0 + 10600, env={"AI_QUOTA_ORCA_WEBHOOK_URL": TEST_WEBHOOK_URL})
+            self.assertEqual(len(sent_payloads), 1)
+
+            # 4) New reset window R2 (still low without intermediate recovery) -> resends and updates reset_at
+            p4 = codex_payload(88.0, r2)
+            p4["codex"]["as_of"] = t0 + 605000
+            self._run_main(p4, agy_present=False, now=t0 + 605000, env={"AI_QUOTA_ORCA_WEBHOOK_URL": TEST_WEBHOOK_URL})
+            self.assertEqual(len(sent_payloads), 2)
+            self.assertEqual(
+                aiq.load_webhook_state(self.webhook_state_file)["alerts"]["codex:low_7d"],
+                {"sent_at": t0 + 605000, "reset_at": r2},
+            )
+
+            # 5) Same R2 -> suppressed
+            p5 = codex_payload(89.0, r2)
+            p5["codex"]["as_of"] = t0 + 620000
+            self._run_main(p5, agy_present=False, now=t0 + 620000, env={"AI_QUOTA_ORCA_WEBHOOK_URL": TEST_WEBHOOK_URL})
+            self.assertEqual(len(sent_payloads), 2)
+
+            # 6) Recovery above threshold (used=50 -> 50% > 15%) clears state without sending
+            p6 = codex_payload(50.0, r2)
+            p6["codex"]["as_of"] = t0 + 620300
+            self._run_main(p6, agy_present=False, now=t0 + 620300, env={"AI_QUOTA_ORCA_WEBHOOK_URL": TEST_WEBHOOK_URL})
+            self.assertEqual(len(sent_payloads), 2)
+            self.assertNotIn("codex:low_7d", aiq.load_webhook_state(self.webhook_state_file)["alerts"])
+
+            # 7) Drops back below threshold within the same R2 -> resends
+            p7 = codex_payload(86.0, r2)
+            p7["codex"]["as_of"] = t0 + 620600
+            self._run_main(p7, agy_present=False, now=t0 + 620600, env={"AI_QUOTA_ORCA_WEBHOOK_URL": TEST_WEBHOOK_URL})
+            self.assertEqual(len(sent_payloads), 3)
+
+    def test_null_reset_at_fallback_keeps_state_until_recovery(self):
+        t0 = 1_800_000_000
+        sent_payloads = []
+
+        def fake_urlopen(req, timeout=None):
+            sent_payloads.append(json.loads(req.data.decode("utf-8")))
+            return _FakeHTTPResponse(200)
+
+        def claude_5h(used_percent):
+            return {
+                "claude": {
+                    "status": 200,
+                    "primary": {"window_minutes": 300, "used_percent": used_percent},
+                    "secondary": {"window_minutes": 10080, "used_percent": 10.0},
+                }
+            }
+
+        with mock.patch.object(aiq.urllib.request, "urlopen", side_effect=fake_urlopen):
+            # Null reset_at fires once and persists reset_at=None
+            self._run_main(claude_5h(85.0), agy_present=False, now=t0, env={"AI_QUOTA_ORCA_WEBHOOK_URL": TEST_WEBHOOK_URL})
+            self.assertEqual(len(sent_payloads), 1)
+            self.assertEqual(
+                aiq.load_webhook_state(self.webhook_state_file)["alerts"]["claude:low_5h"],
+                {"sent_at": t0, "reset_at": None},
+            )
+
+            # >2h later still null reset_at -> stays suppressed
+            self._run_main(claude_5h(90.0), agy_present=False, now=t0 + 10000, env={"AI_QUOTA_ORCA_WEBHOOK_URL": TEST_WEBHOOK_URL})
+            self.assertEqual(len(sent_payloads), 1)
+
+            # Recovery clears state; subsequent drop fires again
+            self._run_main(claude_5h(20.0), agy_present=False, now=t0 + 10300, env={"AI_QUOTA_ORCA_WEBHOOK_URL": TEST_WEBHOOK_URL})
+            self.assertNotIn("claude:low_5h", aiq.load_webhook_state(self.webhook_state_file)["alerts"])
+            self._run_main(claude_5h(85.0), agy_present=False, now=t0 + 10600, env={"AI_QUOTA_ORCA_WEBHOOK_URL": TEST_WEBHOOK_URL})
+            self.assertEqual(len(sent_payloads), 2)
+
+            # Known reset_at R1 followed by transient null reset_at preserves R1
+            r1 = t0 + 200000
+            r2 = r1 + 604800
+            self._run_main(
+                {"codex": {"as_of": t0 + 10900, "secondary": {"window_minutes": 10080, "used_percent": 90.0, "reset_at": r1}}},
+                agy_present=False,
+                now=t0 + 10900,
+                env={"AI_QUOTA_ORCA_WEBHOOK_URL": TEST_WEBHOOK_URL},
+            )
+            self.assertEqual(len(sent_payloads), 3)
+
+            self._run_main(
+                {"codex": {"as_of": t0 + 11200, "secondary": {"window_minutes": 10080, "used_percent": 91.0}}},
+                agy_present=False,
+                now=t0 + 11200,
                 env={"AI_QUOTA_ORCA_WEBHOOK_URL": TEST_WEBHOOK_URL},
             )
             self.assertEqual(len(sent_payloads), 3)
             self.assertEqual(
-                [(t["provider"], t["condition"]) for t in sent_payloads[2]["triggers"]],
-                [("claude", "low_5h")],
+                aiq.load_webhook_state(self.webhook_state_file)["alerts"]["codex:low_7d"],
+                {"sent_at": t0 + 10900, "reset_at": r1},
             )
 
-            # 5) Custom cooldown env var respected; invalid value falls back to 7200
             self._run_main(
-                low_claude_5h,
+                {"codex": {"as_of": t0 + 11500, "secondary": {"window_minutes": 10080, "used_percent": 91.0, "reset_at": r1}}},
                 agy_present=False,
-                now=t0 + 7230,
-                env={"AI_QUOTA_ORCA_WEBHOOK_URL": TEST_WEBHOOK_URL, "AI_QUOTA_WEBHOOK_COOLDOWN": "30"},
+                now=t0 + 11500,
+                env={"AI_QUOTA_ORCA_WEBHOOK_URL": TEST_WEBHOOK_URL},
+            )
+            self.assertEqual(len(sent_payloads), 3)
+
+            self._run_main(
+                {"codex": {"as_of": t0 + 605000, "secondary": {"window_minutes": 10080, "used_percent": 91.0, "reset_at": r2}}},
+                agy_present=False,
+                now=t0 + 605000,
+                env={"AI_QUOTA_ORCA_WEBHOOK_URL": TEST_WEBHOOK_URL},
             )
             self.assertEqual(len(sent_payloads), 4)
 
-            self._run_main(
-                low_claude_5h,
-                agy_present=False,
-                now=t0 + 7300,
-                env={"AI_QUOTA_ORCA_WEBHOOK_URL": TEST_WEBHOOK_URL, "AI_QUOTA_WEBHOOK_COOLDOWN": "not-an-int"},
-            )
-            self.assertEqual(len(sent_payloads), 4)
+    def test_error_alert_dedupes_until_resolved_and_resends_on_recurrence(self):
+        t0 = 1_800_000_000
+        healthy_claude = {
+            "claude": {
+                "status": 200,
+                "primary": {"window_minutes": 300, "used_percent": 10.0},
+                "secondary": {"window_minutes": 10080, "used_percent": 10.0},
+            }
+        }
+        healthy_agy = {
+            "status": "SUCCESS",
+            "command": {
+                "data": {
+                    "groups": [
+                        {
+                            "buckets": [
+                                {"id": "gemini-5h", "remaining_fraction": 0.9},
+                                {"id": "gemini-weekly", "remaining_fraction": 0.9},
+                            ]
+                        }
+                    ]
+                }
+            },
+        }
+        cases = [
+            (
+                "auth_expired",
+                "claude",
+                "auth_expired",
+                {"claude": {"error": "auth-expired-no-refresh"}},
+                healthy_claude,
+                {},
+                {},
+                False,
+            ),
+            (
+                "error",
+                "gemini",
+                "error",
+                {},
+                {},
+                {"error": "agy-timeout"},
+                healthy_agy,
+                True,
+            ),
+        ]
+
+        for name, prov, kind, err_data, ok_data, err_agy, ok_agy, agy_present in cases:
+            with self.subTest(kind=name):
+                for p in (self.webhook_state_file, self.state_file):
+                    if os.path.exists(p):
+                        os.unlink(p)
+
+                sent_payloads = []
+
+                def fake_urlopen(req, timeout=None):
+                    sent_payloads.append(json.loads(req.data.decode("utf-8")))
+                    return _FakeHTTPResponse(200)
+
+                with mock.patch.object(aiq.urllib.request, "urlopen", side_effect=fake_urlopen):
+                    # 1) Initial error fires once
+                    self._run_main(
+                        err_data,
+                        agy_data=err_agy,
+                        agy_present=agy_present,
+                        now=t0,
+                        env={"AI_QUOTA_ORCA_WEBHOOK_URL": TEST_WEBHOOK_URL},
+                    )
+                    self.assertEqual(len(sent_payloads), 1)
+                    alert_key = f"{prov}:{kind}"
+                    self.assertIn(alert_key, aiq.load_webhook_state(self.webhook_state_file)["alerts"])
+
+                    # 2) Same error 1h and 4h later -> suppressed
+                    for dt in (3600, 14400):
+                        self._run_main(
+                            err_data,
+                            agy_data=err_agy,
+                            agy_present=agy_present,
+                            now=t0 + dt,
+                            env={"AI_QUOTA_ORCA_WEBHOOK_URL": TEST_WEBHOOK_URL},
+                        )
+                    self.assertEqual(len(sent_payloads), 1)
+
+                    # 3) Error resolves (error=null) -> state cleared without sending
+                    self._run_main(
+                        ok_data,
+                        agy_data=ok_agy,
+                        agy_present=agy_present,
+                        now=t0 + 14700,
+                        env={"AI_QUOTA_ORCA_WEBHOOK_URL": TEST_WEBHOOK_URL},
+                    )
+                    self.assertEqual(len(sent_payloads), 1)
+                    self.assertNotIn(alert_key, aiq.load_webhook_state(self.webhook_state_file)["alerts"])
+
+                    # 4) Same error recurs -> sends again
+                    self._run_main(
+                        err_data,
+                        agy_data=err_agy,
+                        agy_present=agy_present,
+                        now=t0 + 15000,
+                        env={"AI_QUOTA_ORCA_WEBHOOK_URL": TEST_WEBHOOK_URL},
+                    )
+                    self.assertEqual(len(sent_payloads), 2)
 
     def test_corrupt_webhook_state_file_recovers(self):
+        t0 = 1_800_000_000
         with open(self.webhook_state_file, "w", encoding="utf-8") as fh:
             fh.write("{corrupt-json")
         loaded = aiq.load_webhook_state(self.webhook_state_file)
-        self.assertEqual(loaded, {"cooldowns": {}})
+        self.assertEqual(loaded, {"alerts": {}})
 
         with open(self.webhook_state_file, "w", encoding="utf-8") as fh:
-            json.dump({"cooldowns": {"bad_bool": True, "ok": 1234}}, fh)
+            json.dump(
+                {
+                    "alerts": {
+                        "bad_bool": {"sent_at": True},
+                        "bad_type": "x",
+                        "bad_reset": {"sent_at": 1234, "reset_at": True},
+                        "ok": {"sent_at": 1234},
+                    }
+                },
+                fh,
+            )
         loaded2 = aiq.load_webhook_state(self.webhook_state_file)
-        self.assertEqual(loaded2, {"cooldowns": {"ok": 1234}})
+        self.assertEqual(
+            loaded2,
+            {
+                "alerts": {
+                    "bad_reset": {"sent_at": 1234, "reset_at": None},
+                    "ok": {"sent_at": 1234},
+                }
+            },
+        )
+
+        # Legacy cooldowns format migrates cleanly and backfills reset_at without duplicate send
+        with open(self.webhook_state_file, "w", encoding="utf-8") as fh:
+            json.dump({"cooldowns": {"bad_bool": True, "codex:low_7d": t0, "claude:auth_expired": t0}}, fh)
+        loaded3 = aiq.load_webhook_state(self.webhook_state_file)
+        self.assertEqual(
+            loaded3,
+            {
+                "alerts": {
+                    "codex:low_7d": {"sent_at": t0, "reset_at": None},
+                    "claude:auth_expired": {"sent_at": t0},
+                }
+            },
+        )
+
+        r1 = t0 + 200000
+        with mock.patch.object(aiq.urllib.request, "urlopen") as mocked_open:
+            rc, _ = self._run_main(
+                {
+                    "codex": {
+                        "as_of": t0 + 10000,
+                        "secondary": {"window_minutes": 10080, "used_percent": 90.0, "reset_at": r1},
+                    }
+                },
+                agy_present=False,
+                now=t0 + 10000,
+                env={"AI_QUOTA_ORCA_WEBHOOK_URL": TEST_WEBHOOK_URL},
+            )
+        self.assertEqual(rc, 0)
+        mocked_open.assert_not_called()
+        migrated = aiq.load_webhook_state(self.webhook_state_file)
+        self.assertEqual(migrated["alerts"], {"codex:low_7d": {"sent_at": t0, "reset_at": r1}})
 
     def test_unset_or_invalid_url_fails_safe_without_network_or_state(self):
         now = 1_800_000_000
