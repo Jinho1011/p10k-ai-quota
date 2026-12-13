@@ -379,6 +379,28 @@ def classify_error_kind(error_text: str, status: int | None = None) -> str:
     return "error"
 
 
+def claude_has_refresh_token(now: int) -> bool:
+    """Check local refresh metadata without changing credentials or probing Claude."""
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    try:
+        with open(os.path.join(config_dir, ".credentials.json"), encoding="utf-8") as fh:
+            credentials = json.load(fh)
+    except (OSError, ValueError, RecursionError):
+        return False
+
+    oauth = credentials.get("claudeAiOauth") if isinstance(credentials, dict) else None
+    if not isinstance(oauth, dict):
+        return False
+    token = oauth.get("refreshToken")
+    if not isinstance(token, str) or not token.strip():
+        return False
+    if "refreshTokenExpiresAt" not in oauth:
+        return True
+    # Claude stores OAuth expiration times in Unix epoch milliseconds.
+    expiry = oauth["refreshTokenExpiresAt"]
+    return type(expiry) in (int, float) and expiry != math.inf and expiry > now * 1000
+
+
 def detect_provider_errors(
     data: dict,
     agy_data: dict,
@@ -416,7 +438,13 @@ def detect_provider_errors(
         err = claude.get("error")
         if isinstance(err, str) and err:
             has_claude_history = any(k in state for k in ("cl_5h", "cl_w"))
-            if not (err == "no-token-found" and not has_claude_history and shutil.which("claude") is None):
+            optional_missing = err == "no-token-found" and not has_claude_history and shutil.which("claude") is None
+            idle_expiry = (
+                err == "auth-expired-no-refresh"
+                and status_int not in (401, 403)
+                and claude_has_refresh_token(now)
+            )
+            if not (optional_missing or idle_expiry):
                 errors["claude"] = (err, classify_error_kind(err, status_int))
         elif status_int is not None and status_int >= 400:
             msg = "env-token-expired" if status_int == 401 and claude.get("_env_token_mode") else f"http-{status_int}"
