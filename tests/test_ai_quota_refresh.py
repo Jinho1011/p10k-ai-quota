@@ -83,6 +83,7 @@ class AiQuotaWebhookTests(unittest.TestCase):
                 "AI_QUOTA_WEBHOOK_ERROR_THRESHOLD",
             )
         }
+        fake_env["CLAUDE_CONFIG_DIR"] = str(self.cache_dir)
         if env:
             fake_env.update(env)
 
@@ -235,6 +236,64 @@ class AiQuotaWebhookTests(unittest.TestCase):
         )
         self.assertTrue(payload["providers"]["claude"]["5h"]["stale"])
         self.assertEqual(payload["providers"]["claude"]["5h"]["remaining_percent"], 5)
+
+    def test_claude_idle_expiry_requires_usable_refresh_credentials(self):
+        now = 1_800_000_000
+        path = self.cache_dir / ".credentials.json"
+        env = {"AI_QUOTA_ORCA_WEBHOOK_URL": TEST_WEBHOOK_URL}
+        error = {"error": "auth-expired-no-refresh"}
+        token = {"refreshToken": "test-secret"}
+        cases = [
+            (token, error, False),
+            ({**token, "refreshTokenExpiresAt": now * 1000 + 1}, error, False),
+            ({**token, "refreshTokenExpiresAt": now * 1000}, error, True),
+            ({**token, "refreshTokenExpiresAt": now * 1000 - 1}, error, True),
+            ({**token, "refreshTokenExpiresAt": "tomorrow"}, error, True),
+            ({**token, "refreshTokenExpiresAt": None}, error, True),
+            ({}, error, True),
+            ({"refreshToken": " "}, error, True),
+            ({"refreshToken": True}, error, True),
+            ([], error, True),
+            (None, error, True),  # Corrupt JSON
+            (token, {"error": "no-token-found"}, True),
+            (token, {"error": "env-token-expired"}, True),
+            (token, {"status": 401}, True),
+            (token, {"status": 403}, True),
+            (token, {**error, "status": 401}, True),
+        ]
+        for oauth, probe, should_alert in cases:
+            with self.subTest(oauth=oauth, probe=probe):
+                Path(self.webhook_state_file).unlink(missing_ok=True)
+                contents = "{" if oauth is None else json.dumps({"claudeAiOauth": oauth})
+                path.write_text(contents)
+                with (
+                    mock.patch.object(aiq.shutil, "which", return_value="/bin/claude"),
+                    mock.patch.object(aiq.urllib.request, "urlopen", return_value=_FakeHTTPResponse(200)) as post,
+                ):
+                    rc, stderr = self._run_main({"claude": probe}, agy_present=False, now=now, env=env)
+                self.assertEqual(rc, 0)
+                self.assertEqual(post.call_count, int(should_alert))
+                self.assertNotIn("test-secret", stderr)
+                self.assertEqual(path.read_text(), contents)
+                if should_alert:
+                    body = post.call_args.args[0].data
+                    self.assertNotIn(b"test-secret", body)
+                    trigger = json.loads(body)["triggers"][0]
+                    self.assertEqual((trigger["provider"], trigger["condition"]), ("claude", "auth_expired"))
+
+    def test_idle_expiry_rearms_auth_alert_and_retains_stale_quota(self):
+        now = 1_800_000_000
+        env = {"AI_QUOTA_ORCA_WEBHOOK_URL": TEST_WEBHOOK_URL}
+        Path(self.state_file).write_text(json.dumps({"cl_5h": {"used": 95, "at": now - 3600}}))
+        (self.cache_dir / ".credentials.json").write_text('{"claudeAiOauth":{"refreshToken":"test"}}')
+        with mock.patch.object(aiq.urllib.request, "urlopen", return_value=_FakeHTTPResponse(200)) as post:
+            self._run_main({"claude": {"status": 403}}, agy_present=False, now=now, env=env)
+            self._run_main({"claude": {"error": "auth-expired-no-refresh"}}, agy_present=False, now=now + 300, env=env)
+            self.assertEqual(post.call_count, 1)
+            self.assertNotIn("claude:auth_expired", aiq.load_webhook_state(self.webhook_state_file)["alerts"])
+            self.assertIn("5h 5%%?", Path(self.prompt_file).read_text())
+            self._run_main({"claude": {"status": 401}}, agy_present=False, now=now + 600, env=env)
+            self.assertEqual(post.call_count, 2)
 
     def test_auth_expired_and_error_triggers(self):
         now = 1_800_000_000
